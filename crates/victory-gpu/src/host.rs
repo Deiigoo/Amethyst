@@ -8017,7 +8017,7 @@ fn lock_line(frames: f64) {
         return;
     }
     let mut all: Vec<_> = waits.into_iter().collect();
-    all.sort_by(|a, b| b.1.cmp(&a.1));
+    all.sort_by_key(|e| std::cmp::Reverse(e.1));
     let text: Vec<String> =
         all.iter().take(8).map(|((me, them), ns)| format!("{me} for {them}: {:.2} ms", *ns as f64 / 1e6 / frames)).collect();
     tracing::info!("the submission lock waited for, per frame: {}", text.join("; "));

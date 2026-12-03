@@ -2665,7 +2665,7 @@ mod tests {
             all.dedup();
             all.len()
         };
-        assert_eq!(sections, if most == 0 { 1 } else { SPLIT_FROM / most });
+        assert_eq!(sections, SPLIT_FROM.checked_div(most).unwrap_or(1));
         // Four pages, two of each section (or just four).
         let at = if most == 0 { 254 } else { most - 2 };
         let four = &pages[at..at + 4];
