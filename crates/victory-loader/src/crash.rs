@@ -678,6 +678,14 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // A function that addresses its frame through a register: that
+            // register must point into the stack, or the unwind reads where it
+            // says and faults (the profiler stopped a thread in our thunks with
+            // the title's value there: read 0x48d in RtlpUnwindPrologue,
+            // 2026-12-02).
+            if !frame_register_in(context, image, entry, low, high) {
+                break;
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
@@ -698,6 +706,42 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// Whether the frame register of the function `entry` describes, if it has
+/// one, holds an address in `low..high`.
+fn frame_register_in(
+    context: &CONTEXT,
+    image: u64,
+    entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY,
+    low: usize,
+    high: usize,
+) -> bool {
+    // SAFETY: the entry and its unwind information lie in a mapped image
+    // (the system found them for this address).
+    let register = unsafe {
+        let info = (image as usize + (*entry).Anonymous.UnwindData as usize) as *const u8;
+        info.add(3).read() & 0x0f
+    };
+    let value = match register {
+        0 => return true,
+        1 => context.Rcx,
+        2 => context.Rdx,
+        3 => context.Rbx,
+        4 => context.Rsp,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        8 => context.R8,
+        9 => context.R9,
+        10 => context.R10,
+        11 => context.R11,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        _ => context.R15,
+    } as usize;
+    (low..high).contains(&value)
 }
 
 /// `module+rva`, or the bare address.

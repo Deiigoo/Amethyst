@@ -57,8 +57,59 @@ fn refresh_in_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FRESH").is_some_and(|v| v == "1"))
 }
 
+static LIST: OnceLock<PathBuf> = OnceLock::new();
+
+/// The shaders a line of `no-reuse.txt` names (beside the pipeline library:
+/// the BLAKE3 of a container in hex, then anything; `#` begins a comment).
+fn listed(text: &str) -> std::collections::HashSet<[u8; 32]> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|h| blake3::Hash::from_hex(h).ok())
+        .map(|h| *h.as_bytes())
+        .collect()
+}
+
+/// Whether the driver's compiler is given `container`'s translation without
+/// the pass it crashes on (`emit::without_reuse`): those on the list.
+/// `VICTORY_NO_REUSE=0`: none, as before.
+fn no_reuse(container: &[u8]) -> bool {
+    static KEYS: OnceLock<std::collections::HashSet<[u8; 32]>> = OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        if std::env::var_os("VICTORY_NO_REUSE").is_some_and(|v| v == "0") {
+            return Default::default();
+        }
+        let text = LIST.get().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        listed(&text)
+    });
+    !keys.is_empty() && keys.contains(blake3::hash(container).as_bytes())
+}
+
+/// The key of `container`'s translation ([`build`]), another one for a
+/// translation made without that pass.
+fn build_for(without: bool) -> [u8; 32] {
+    let build = build();
+    if !without {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"without reuse");
+    *hash.finalize().as_bytes()
+}
+
+fn translate_as(without: bool, container: &[u8]) -> Result<HostShader, String> {
+    let made = if without {
+        victory_shader::emit::without_reuse(|| victory_shader::emit::translate(container))
+    } else {
+        victory_shader::emit::translate(container)
+    };
+    made.map_err(|e| e.to_string())
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let _ = LIST.set(dir.with_file_name("pipelines").join("no-reuse.txt"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -161,9 +212,10 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let without = no_reuse(container);
+    let translate = |c: &[u8]| translate_as(without, c);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &build_for(without), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -173,9 +225,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let without = no_reuse(container);
+    let translate = |c: &[u8]| translate_as(without, c);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build_for(without), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }
@@ -584,5 +637,23 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+}
+
+#[cfg(test)]
+mod no_reuse_tests {
+    #[test]
+    fn the_list_names_whole_hashes_and_takes_comments() {
+        let h = blake3::hash(b"a shader");
+        let text = format!("# a comment\n{} the driver's compiler crashed\n0123 too short\n\n", h.to_hex());
+        let keys = super::listed(&text);
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains(h.as_bytes()));
+    }
+
+    #[test]
+    fn a_translation_without_the_pass_has_a_key_of_its_own() {
+        assert_eq!(super::build_for(false), super::build());
+        assert_ne!(super::build_for(true), super::build());
     }
 }

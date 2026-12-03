@@ -58,6 +58,10 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    #[cfg(windows)]
+    if fsr.is_none() {
+        victory_hle::modules::fidelityfx::without_upscaler();
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -225,6 +229,23 @@ pub fn run(
             }
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
+    }
+    // The title's per-frame constant ring (VICTORY_TITLE_CBV_ALIGN,
+    // VICTORY_TITLE_RING_PAGES; each off without it): constant buffers on
+    // 256 bytes, a bigger ring.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::constant_ring::apply_asked(image.base(), size) };
+    }
+    // The title's submission thread puts its cache-flush list in the call of
+    // the lists around it (VICTORY_TITLE_SUBMIT_MERGE; off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).

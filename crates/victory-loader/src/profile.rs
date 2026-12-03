@@ -131,7 +131,11 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
         });
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
-    for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
+    // The title's own threads are left out (`VICTORY_PROFILE_TITLE=1`: in):
+    // their stacks pass through our thunks, whose registers hold the title's
+    // values, and an unwind there faulted (2026-12-02).
+    let title = std::env::var_os("VICTORY_PROFILE_TITLE").is_some_and(|v| v == "1");
+    for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null() && (title || !t.start.contains("victory-image"))) {
         t.now = cpu(t.handle);
         ran.push((t.now - t.last, id));
         t.last = t.now;

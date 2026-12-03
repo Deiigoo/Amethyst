@@ -164,6 +164,39 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// The fewest of [`BACKS`] there were since [`trim_backs`] last looked, and
+/// how many it let go since the start.
+static BACKS_LOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+pub(crate) static BACKS_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Spare lists now (for the memory line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn spare_backs() -> usize {
+    held(&BACKS).len()
+}
+
+/// A list of ours on its way out.
+struct Gone(#[allow(dead_code)] Box<List>);
+
+/// Lets go of spare lists that were not needed for a minute: a world that
+/// loads leaves hundreds, each with a host list and its allocators' memory.
+/// They are a stack: the unused ones are at its bottom. Called by
+/// `super::trim_idle`, once a minute.
+pub(crate) fn trim_backs() {
+    let gone: Vec<usize> = {
+        let mut backs = held(&BACKS);
+        let low = BACKS_LOW.swap(backs.len(), Relaxed);
+        let n = if low == usize::MAX { 0 } else { super::spare_lists(low.min(backs.len())) };
+        backs.drain(..n).collect()
+    };
+    BACKS_TRIMMED.fetch_add(gone.len() as u64, Relaxed);
+    for back in gone {
+        // SAFETY: made by `Box::into_raw` (`back_list`), and out of the pool:
+        // no recording has it. Dropped once what runs now has finished.
+        crate::host::retire(Gone(unsafe { Box::from_raw(back as *mut List) }));
+    }
+}
+
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -294,7 +327,13 @@ fn give_back(streams: Vec<Vec<u64>>) {
 
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    let spare = {
+        let mut backs = held(&BACKS);
+        let spare = backs.pop();
+        BACKS_LOW.fetch_min(backs.len(), Relaxed);
+        spare
+    };
+    if let Some(back) = spare {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
@@ -577,8 +616,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+/// `(count, carried)`, and with `VICTORY_PRECISE_BARRIERS=1` the groups and
+/// their barriers ([`super::groups::blobs`]); without them the translator
+/// drains.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // SAFETY: the title passes `count` groups, or null.
+    let blobs = if super::groups::on() { unsafe { super::groups::blobs(count, groups.cast()) } } else { None };
+    match blobs {
+        Some(blobs) => front(this).put_with(BARRIER_GROUPS, &[u64::from(count), 1], &blobs),
+        None => front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]),
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -749,7 +796,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let carried = w.get(1) == Some(&1);
+                let groups = if carried { super::groups::rebuild(n as u32, &w[2..]) } else { None };
+                let at = groups.as_ref().map_or(std::ptr::null(), |g| g.as_ptr().cast());
+                super::barrier_groups(list, n as u32, at);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

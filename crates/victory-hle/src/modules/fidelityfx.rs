@@ -236,7 +236,16 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    // FSR frame generation, if asked for (VICTORY_FSR_FRAMEGEN): its DLL from
+    // the same folder; without it, upscaling only (said which file to copy).
+    victory_gpu::framegen::use_dir(dir);
     Ok(())
+}
+
+/// The run has no PC upscaler: frame generation, if asked for, is not used
+/// (said so).
+pub fn without_upscaler() {
+    victory_gpu::framegen::no_upscaler();
 }
 
 /// Whether the host's FidelityFX serves the title's.
@@ -699,6 +708,10 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        // FSR frame generation's prepare pass (ReVIctory 9f3db07), right
+        // behind on the same list, from the same depth and motion vectors in
+        // the same states.
+        victory_gpu::framegen::prepare(list, &prepare_inputs(dispatch, &ctx.creation.description));
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -712,6 +725,40 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// What frame generation's prepare pass takes from an upscaling whose
+/// textures are already the host's: depth and motion vectors as given to the
+/// upscaler, and of the values after the sizes (sharpening, sharpness, frame
+/// time, pre-exposure, reset, near, far, vertical field of view, metres per
+/// unit, flags) the frame time, reset and camera.
+fn prepare_inputs(
+    dispatch: &DispatchUpscale,
+    create: &CreateUpscale,
+) -> victory_gpu::framegen::PrepareInputs {
+    let resource = |r: &Resource| victory_gpu::framegen::Resource {
+        resource: r.resource,
+        description: r.description,
+        state: r.state,
+    };
+    let s = &dispatch.settings;
+    let float = |i: usize| f32::from_bits(s[i]);
+    victory_gpu::framegen::PrepareInputs {
+        depth: resource(&dispatch.resources[1]),
+        motion: resource(&dispatch.resources[2]),
+        render_size: dispatch.render_size,
+        jitter: dispatch.jitter,
+        motion_scale: dispatch.motion_scale,
+        frame_time_ms: float(2),
+        // A C bool: its first byte (the rest is padding).
+        reset: s[4] & 0xff != 0,
+        near: float(5),
+        far: float(6),
+        fov: float(7),
+        meters: float(8),
+        upscaler_flags: create.flags,
+        max_render: create.max_render,
+    }
 }
 
 pub(crate) fn module() -> HleModule {

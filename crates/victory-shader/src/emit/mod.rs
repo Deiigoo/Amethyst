@@ -223,6 +223,32 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+thread_local! {
+    /// Module passes left out of what this thread translates ([`without_reuse`]).
+    static LEFT_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The module passes this thread leaves out.
+pub(crate) fn left_out() -> u32 {
+    LEFT_OUT.get()
+}
+
+/// Runs `f` with what this thread translates not going through the pass that
+/// gives one instruction for one value. AMD's compiler (32.0.32029.2010, RX
+/// 9070) reads address 8 and ends the process on some programs that went
+/// through it, and on none of those without. The pass is exact, so the
+/// program computes the same either way.
+pub fn without_reuse<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LEFT_OUT.set(self.0);
+        }
+    }
+    let _back = Back(LEFT_OUT.replace(bitcode::opt::REUSE));
+    f()
+}
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction

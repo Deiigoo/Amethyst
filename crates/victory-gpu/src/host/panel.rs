@@ -461,6 +461,9 @@ impl Counters {
 /// Snapshot of data rendered onto the HUD canvas.
 struct Snapshot {
     fps: f64,
+    /// Frames shown per second with FSR frame generation (the game's own
+    /// are `fps`); `None` without it.
+    generated_fps: Option<f64>,
     frame_ms: f64,
     gpu_ms: f64,
     gpu_pct: u32,
@@ -524,9 +527,20 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     // 1. Large coloured FPS header.
     let fps_str = format!("{:.0} FPS", s.fps.round());
     c.text(14, 12, 4, fps_color(s.fps), &fps_str);
-    // Subtle FPS decimal & ms badge on the right of the header.
-    let badge = format!("{:.1} FPS", s.fps);
-    c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
+    // On the right of the header: with frame generation, the frames shown
+    // (the big number is the game's own); else the decimals.
+    match s.generated_fps {
+        Some(shown) => {
+            let badge = format!("FG {:.0} FPS", shown.round());
+            c.text(BASE_W - 14 - badge.len() as u32 * 12, 10, 2, GREEN, &badge);
+            let native = format!("NATIVOS {:.0}", s.fps.round());
+            c.text(BASE_W - 14 - native.len() as u32 * 12, 32, 2, MUTED, &native);
+        }
+        None => {
+            let badge = format!("{:.1} FPS", s.fps);
+            c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
+        }
+    }
 
     // 2. Resolution | draws | GPU ms.
     let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
@@ -716,6 +730,8 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// Frames shown per second with frame generation, from the presenter.
+    generated_fps: Option<f64>,
 }
 
 impl Panel {
@@ -735,7 +751,49 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            generated_fps: None,
         }
+    }
+
+    /// The frames shown per second with frame generation (`None`: none
+    /// generated), for the next text.
+    pub(super) fn set_generation(&mut self, fps: Option<f64>) {
+        self.generated_fps = fps;
+    }
+
+    /// Whether the box is to be drawn this frame.
+    pub(super) fn showing(&self) -> bool {
+        shown().load(Ordering::Relaxed) && self.snap.is_some() && !self.failed
+    }
+
+    /// Records the box onto `ui`, a texture of ours that FSR frame generation
+    /// lays over every frame it shows (in `held`, and left in it): cleared to
+    /// transparent, then the box as on a buffer. Whether it was drawn.
+    pub(super) fn draw_ui(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        ui: &ID3D12Resource,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+        held: D3D12_RESOURCE_STATES,
+    ) -> bool {
+        if !self.showing() {
+            return false;
+        }
+        // SAFETY: an open list; our texture, in `held` and back to it.
+        unsafe {
+            let l = &list.list;
+            l.ResourceBarrier(&[transition(ui, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            l.ClearRenderTargetView(host.rtv(Some(ui), None), &[0.0, 0.0, 0.0, 0.0], None);
+            l.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        self.draw(host, list, ui, size, format);
+        // SAFETY: as above.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(ui, D3D12_RESOURCE_STATE_COPY_DEST, held)]);
+        }
+        true
     }
 
     /// A frame was presented; `line`: the counters go back to 0 right behind
@@ -807,6 +865,7 @@ impl Panel {
 
         self.snap = Some(Snapshot {
             fps,
+            generated_fps: self.generated_fps,
             frame_ms: ms,
             gpu_ms,
             gpu_pct,
@@ -947,8 +1006,9 @@ mod tests {
 
     #[test]
     fn a_box_is_painted() {
-        let snap = Snapshot {
+        let mut snap = Snapshot {
             fps: 32.0,
+            generated_fps: None,
             frame_ms: 31.2,
             gpu_ms: 28.7,
             gpu_pct: 92,
@@ -977,7 +1037,10 @@ mod tests {
             sys_commit_gb: 48.0,
             history_ms: vec![28.0, 31.0, 85.0, 32.0],
         };
+        let plain = paint_hud(&snap);
+        snap.generated_fps = Some(63.6);
         let canvas = paint_hud(&snap);
+        assert!(canvas.rgb != plain.rgb, "the generated rate is shown");
         for scale in [1u32, 2] {
             let (width, height) = size(scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;

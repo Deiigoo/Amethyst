@@ -31,10 +31,14 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+pub mod submit_merge;
+pub mod constant_ring;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod waits;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]

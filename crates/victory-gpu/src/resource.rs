@@ -1237,6 +1237,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// When [`texture_at`] last handed it out (`crate::host::moment`; made
+    /// then too): for [`evict_placed`].
+    touched: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1468,6 +1471,38 @@ pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
 #[cfg(windows)]
 static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Title textures made and dropped since the start (diagnostics: whether
+/// the title lets go of the ones it makes).
+#[cfg(windows)]
+pub(crate) static TEXTURE_LIFE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Title textures alive by reference count (1, 2, 3 and more) and, of
+/// them, the ones made over a heap or title memory another alive texture
+/// also begins at (diagnostics, for the memory line).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn texture_refs() -> [u64; 4] {
+    let mut out = [0u64; 4];
+    // It goes through every texture under the lock of the table: only if
+    // asked.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_REFS").is_some_and(|v| v == "1")) {
+        return out;
+    }
+    let mut starts = std::collections::HashSet::new();
+    let all = textures();
+    for &at in all.iter() {
+        let refs = object::refs(at as This);
+        out[(refs as usize).clamp(1, 3) - 1] += 1;
+        // SAFETY: in the table, so alive (as in `census`).
+        let r = unsafe { &*(at as *const Resource) };
+        if !starts.insert(r.data() as usize) {
+            out[3] += 1;
+        }
+    }
+    out
+}
 
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
@@ -2795,6 +2830,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            touched: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2802,6 +2838,7 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
+        TEXTURE_LIFE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
@@ -2831,6 +2868,7 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::texlate::gone(address);
             textures().remove(&address);
+            TEXTURE_LIFE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -3164,6 +3202,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        let touched = &resource(r as This).host.touched;
+        let now = crate::host::moment();
+        if touched.load(std::sync::atomic::Ordering::Relaxed) != now {
+            touched.store(now, std::sync::atomic::Ordering::Relaxed);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3191,6 +3234,141 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     Some(out)
+}
+
+/// Whether resources [`texture_at`] made that nothing has asked for in
+/// minutes are let go ([`evict_placed`]; on by default,
+/// `VICTORY_PLACED_EVICT=0`: kept for the run, as before).
+#[cfg(windows)]
+fn evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_EVICT").is_none_or(|v| v != "0"))
+}
+
+/// Taken out of [`PLACED_TEXTURES`] (no new holder can find them), released
+/// once they stayed idle for a while after that: the resource and when.
+#[cfg(windows)]
+static EVICTING: std::sync::Mutex<std::collections::VecDeque<(usize, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Resources of [`PLACED_TEXTURES`] released since the start (for the
+/// memory line).
+#[cfg(windows)]
+pub(crate) static EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Looks of [`evict_placed`], their microseconds, and the longest one.
+#[cfg(windows)]
+pub(crate) static EVICT_US: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether placed texture `r` has no host copy and nothing has asked for it
+/// (a view resolved to it, a host copy asked of it) for `ms` and `frames`.
+#[cfg(windows)]
+fn placed_idle(r: &Resource, ms: u64, frames: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = std::ptr::from_ref(r) as usize;
+    let used = r.host.used.load(Relaxed);
+    fills(&r.desc)
+        && crate::host::long_ago(r.host.touched.load(Relaxed), ms, frames)
+        && (used == 0 || crate::host::long_ago(used, ms, frames))
+        && !crate::texture::host_wrote(at)
+        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+}
+
+/// The title streams textures by placing them in its own memory and viewing
+/// that memory, without resource objects: [`texture_at`] makes one for each
+/// address and description, and kept them for the run. A street makes some
+/// 250 a second, most at addresses an earlier one had (the title reuses its
+/// memory): 380,000 after 20 minutes, never one let go, 5 KB of our memory
+/// each besides, until the PC ran out of memory (2026-11-28, RX 9070 /
+/// 32 GB). Here, in parts, those without a host copy that nothing asked
+/// for in two minutes leave the table (a later view of the memory makes a
+/// new one), and are released 30 s after that if still idle: their views
+/// go stale as when the title releases a texture (`Drop for Resource`).
+#[cfg(windows)]
+pub(crate) fn evict_placed() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_MS: u64 = 120_000;
+    const IDLE_FRAMES: u64 = 240;
+    const GRACE_MS: u64 = 30_000;
+    const GRACE_FRAMES: u64 = 60;
+    // A little each second: this runs on the thread that submits.
+    const PART: usize = 4_096;
+    const RELEASES: usize = 1_024;
+    if !evict_on() {
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::coarse_ms();
+    if now_ms < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now_ms + 250, Relaxed);
+    let began = std::time::Instant::now();
+    // Those taken out before and idle since: released (outside every lock
+    // the release takes: the table of textures, the views).
+    let ready: Vec<usize> = {
+        let mut evicting = EVICTING.lock().unwrap_or_else(|e| e.into_inner());
+        // In the order they were taken out: the first waited longest.
+        let due = evicting
+            .iter()
+            .take(RELEASES)
+            .take_while(|&&(_, out)| crate::host::long_ago(out, GRACE_MS, GRACE_FRAMES))
+            .count();
+        let looked: Vec<_> = evicting.drain(..due).collect();
+        let mut ready = Vec::new();
+        for (at, _) in looked {
+            // SAFETY: ours until released below; nobody else releases it.
+            let r = unsafe { &*(at as *const Resource) };
+            if placed_idle(r, GRACE_MS, GRACE_FRAMES) {
+                ready.push(at);
+            } else {
+                // Used since by one who had found it: looked at again later.
+                evicting.push_back((at, crate::host::moment()));
+            }
+        }
+        ready
+    };
+    for at in ready {
+        object::release_boxed::<Resource>(at as This);
+        EVICTED.fetch_add(1, Relaxed);
+    }
+    // A part of the table each time, the next part the next time.
+    static FROM: std::sync::Mutex<Option<(u64, [u32; 14])>> = std::sync::Mutex::new(None);
+    let mut from = FROM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let start = from.unwrap_or((0, [0; 14]));
+        let mut gone = Vec::new();
+        // The one after this part, where the next look begins (none: the
+        // end was reached, the next look begins at the start).
+        *from = None;
+        for (n, (key, &at)) in map.range(start..).enumerate() {
+            if n == PART {
+                *from = Some(*key);
+                break;
+            }
+            // SAFETY: in the table, so not released.
+            let r = unsafe { &*(at as *const Resource) };
+            if placed_idle(r, IDLE_MS, IDLE_FRAMES) {
+                gone.push(*key);
+            }
+        }
+        let moment = crate::host::moment();
+        for key in gone {
+            if let Some(at) = map.remove(&key) {
+                out.push((at, moment));
+            }
+        }
+    }
+    drop(from);
+    if !out.is_empty() {
+        EVICTING.lock().unwrap_or_else(|e| e.into_inner()).extend(out);
+    }
+    EVICT_US[0].fetch_add(1, Relaxed);
+    EVICT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    EVICT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
 }
 
 pub(crate) extern "system" fn create_placed(

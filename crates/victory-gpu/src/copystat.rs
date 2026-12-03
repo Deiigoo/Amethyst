@@ -877,6 +877,30 @@ fn log_memory() {
         mb(card[3]),
     );
     {
+        let life = crate::resource::TEXTURE_LIFE.each_ref().map(|a| a.load(Relaxed));
+        let refs = crate::resource::texture_refs();
+        tracing::info!(
+            "title textures since the start: {} made, {} dropped, {} alive (by references: {} with 1, {} with 2, {} with more; {} begin where another alive one begins); placed textures let go idle (VICTORY_PLACED_EVICT=0: kept): {}, in {} looks of {:.2} ms, the longest {:.1}; idle host lists: {} now, {} let go unused (VICTORY_LIST_TRIM=0: kept); spare translated lists: {} now, {} let go; the card's idle textures kept up to {} %",
+            life[0],
+            life[1],
+            life[0].saturating_sub(life[1]),
+            refs[0],
+            refs[1],
+            refs[2],
+            refs[3],
+            crate::resource::EVICTED.load(Relaxed),
+            crate::resource::EVICT_US[0].load(Relaxed),
+            crate::resource::EVICT_US[1].load(Relaxed) as f64 / 1e3
+                / crate::resource::EVICT_US[0].load(Relaxed).max(1) as f64,
+            crate::resource::EVICT_US[2].load(Relaxed) as f64 / 1e3,
+            crate::list::idle_lists(),
+            crate::list::TRIMMED.load(Relaxed),
+            crate::list::thin::spare_backs(),
+            crate::list::thin::BACKS_TRIMMED.load(Relaxed),
+            crate::host::vram_percent(),
+        );
+    }
+    {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
@@ -988,7 +1012,7 @@ fn log_memory() {
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
+         made by the host, {} preludes made for them ({} allocators and {} lists in the pool), private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
@@ -1000,6 +1024,8 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
+        crate::host::preludes::counts()[0],
+        crate::host::preludes::counts()[1],
         lists[2] as i64 as f64 / (1 << 20) as f64,
         mb(census[7]),
         mb(census[8]),

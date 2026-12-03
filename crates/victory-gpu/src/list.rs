@@ -20,6 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+pub(crate) mod groups;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -241,6 +242,72 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// The fewest idle host lists there were since [`trim_idle`] last looked.
+#[cfg(windows)]
+static IDLE_LOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Idle host lists [`trim_idle`] let go since the start.
+#[cfg(windows)]
+pub(crate) static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Idle host lists now (for the memory line).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn idle_lists() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
+/// How many of `low` idle lists, none of them needed in a minute, are let go
+/// at one look: what passes the reserve, some at a time.
+#[cfg(windows)]
+fn spare_lists(low: usize) -> usize {
+    const RESERVE: usize = 64;
+    const MOST: usize = 128;
+    low.saturating_sub(RESERVE).min(MOST)
+}
+
+/// Lets go of idle host lists that were not needed for a minute: each keeps
+/// the memory of its command allocators, and a peak while a world loads may
+/// leave hundreds. The pool is a stack, so the unused ones are at its
+/// bottom. Called by the sweep. `VICTORY_LIST_TRIM=0`: kept, as before.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LIST_TRIM").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next {
+        return;
+    }
+    NEXT.store(now + 60_000, Relaxed);
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let low = IDLE_LOW.swap(idle.0.len(), Relaxed);
+        // (The first look only begins the minute.)
+        let n = if next == 0 || low == usize::MAX { 0 } else { spare_lists(low.min(idle.0.len())) };
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        gone
+    };
+    TRIMMED.fetch_add(gone.len() as u64, Relaxed);
+    drop(gone);
+    thin::trim_backs();
+}
+
+#[cfg(all(test, windows))]
+mod trim_tests {
+    #[test]
+    fn unused_lists_go_down_to_the_reserve() {
+        assert_eq!(super::spare_lists(0), 0);
+        assert_eq!(super::spare_lists(64), 0);
+        assert_eq!(super::spare_lists(100), 36);
+        assert_eq!(super::spare_lists(512), 128);
+    }
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -256,6 +323,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
+        IDLE_LOW.fetch_min(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
@@ -2140,7 +2208,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2155,14 +2223,136 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        // The barriers the groups ask for (`VICTORY_PRECISE_BARRIERS=1`,
+        // after ReVIctory), else one drain as before.
+        if groups::on() && precise(list, count, groups.cast()) {
+            return;
+        }
+        groups::drained();
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
+
+/// Whether the host takes enhanced barriers
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`).
+#[cfg(windows)]
+fn enhanced() -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        let on = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+        tracing::info!(enhanced = on, "the title's barrier groups are made precise (VICTORY_PRECISE_BARRIERS)");
+        on
+    })
+}
+
+/// What a title texture is on the host, for barriers on it
+/// ([`groups::Texture`]); nothing is made here.
+#[cfg(windows)]
+fn texture_kind(resource: This) -> groups::Texture {
+    if resource.is_null() || !crate::resource::is_resource(resource) {
+        return groups::Texture::Missing;
+    }
+    if crate::resource::made_copy(resource).is_none() {
+        return groups::Texture::Missing;
+    }
+    if crate::resource::twin(resource).is_some() {
+        return groups::Texture::Twin;
+    }
+    if crate::resource::alias_of(resource).is_some() {
+        return groups::Texture::Alias;
+    }
+    groups::Texture::Plain
+}
+
+/// Records the barriers `count` groups at `groups` ask for, if they can be
+/// made precise (counted either way); `false`: the caller drains.
+#[cfg(windows)]
+fn precise(list: &crate::host::HostList, count: u32, groups: *const groups::Group) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: the title's groups for this call, or ones carried
+    // (`thin::rebuild`), or null.
+    let mut target_writes = false;
+    let plan = match unsafe { groups::items(count, groups) } {
+        Some(items) if groups::targets() && enhanced() => {
+            let plan = groups::plan_with(&items, true, true, texture_kind);
+            // (Counted: what would have been a drain for a target.)
+            target_writes = matches!(plan, groups::Plan::Global(_))
+                && groups::plan(&items, true, texture_kind) == groups::Plan::Drain(groups::Why::Target);
+            plan
+        }
+        Some(items) => groups::plan(&items, enhanced(), texture_kind),
+        None => groups::Plan::Drain(groups::Why::Uncarried),
+    };
+    let plan = match plan {
+        // (Made valid by the plan; never recorded otherwise: a barrier the
+        // runtime refuses fails the list's close.)
+        groups::Plan::Global(s) if !groups::scopes_valid(&s) => groups::Plan::Drain(groups::Why::Invalid),
+        groups::Plan::Global(s) => {
+            let barrier = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(s.sync_after as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(s.access_before as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(s.access_after as i32),
+            };
+            // SAFETY: an open list.
+            if unsafe { list.list.global(&barrier) } {
+                groups::Plan::Global(s)
+            } else {
+                groups::Plan::Drain(groups::Why::NoList7)
+            }
+        }
+        groups::Plan::Uav(textures) => {
+            let host: Option<Vec<Barrier>> = textures
+                .iter()
+                .map(|&t| {
+                    let copy = crate::resource::made_copy(t)?;
+                    Some(Barrier {
+                        first: windows::core::Interface::as_raw(&copy.texture).cast_const().cast(),
+                        ..UAV_BARRIER
+                    })
+                })
+                .collect();
+            match host {
+                Some(host) => {
+                    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                    // SAFETY: the same layout; borrowed pointers of host
+                    // copies the title's textures hold until the list has
+                    // run (as `host_barrier`'s).
+                    let host = unsafe {
+                        std::slice::from_raw_parts(host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), host.len())
+                    };
+                    // SAFETY: an open list and live textures.
+                    unsafe { list.list.barriers(host) };
+                    groups::Plan::Uav(textures)
+                }
+                None => groups::Plan::Drain(groups::Why::Unresolved),
+            }
+        }
+        plan => plan,
+    };
+    groups::count(count, &plan);
+    if target_writes && matches!(plan, groups::Plan::Global(_)) {
+        groups::targets_made_global(count);
+    }
+    !matches!(plan, groups::Plan::Drain(_))
+}
+
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the

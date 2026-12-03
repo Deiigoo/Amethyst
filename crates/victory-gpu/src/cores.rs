@@ -246,6 +246,12 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Whether a thread asks though all cores are alike: the submitting one, for
+/// [`lane_core`].
+fn asks_anyway(what: &str) -> bool {
+    what == "victory-submit"
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
@@ -260,8 +266,11 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for, but for the thread
+    // that may be given a core of its own ([`lane_core`]): on a processor of
+    // one kind of cores (Ryzen 7 9800X3D) it never asked, so the switch kept
+    // every thread off the core and gave it to none.
+    if fast.is_empty() && !asks_anyway(what) {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -288,6 +297,13 @@ mod tests {
         let (own, others) = one_core(&eight).unwrap();
         assert_eq!((own, others.len()), (vec![14, 15], 22));
         assert!(fast_by_class(&[]).is_empty());
+        // All cores alike (eight of two threads): one can still be kept free,
+        // and the submitting thread asks for it.
+        let alike: Vec<(u32, u8, u8)> = (0..16).map(|n| (256 + n, 0, n as u8 / 2 * 2)).collect();
+        assert!(fast_by_class(&alike).is_empty());
+        let (own, others) = one_core(&alike).unwrap();
+        assert_eq!((own, others.len()), (vec![270, 271], 14));
+        assert!(asks_anyway("victory-submit") && !asks_anyway("victory-list"));
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
     }

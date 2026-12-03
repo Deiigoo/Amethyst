@@ -344,6 +344,31 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 }
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// The round it waits for when dropped; `None` if it was done at once.
+    pub(crate) fn round(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// Waits until round `mark` of the heaps' records is done (0: none);
+/// whether it had to wait.
+#[cfg(windows)]
+pub(crate) fn wait_round(mark: u64) -> bool {
+    if mark == 0 {
+        return false;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if rounds.1 >= mark {
+        return false;
+    }
+    while rounds.1 < mark {
+        rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
+    }
+    true
+}
+
+#[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let Some(mine) = self.0 else {
@@ -1422,7 +1447,20 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    make_waiting_of(take_made_late());
+}
+
+/// The textures made since the last call, for [`make_waiting_of`]: taken
+/// when a submission is prepared (`VICTORY_SEND_STAGE`), their slots made
+/// once its round of the heaps' records is done, before it runs.
+#[cfg(windows)]
+pub(crate) fn take_made_late() -> Vec<usize> {
+    std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// [`make_waiting`] for the textures `made`.
+#[cfg(windows)]
+pub(crate) fn make_waiting_of(made: Vec<usize>) {
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1576,7 +1614,11 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        if blank_filler() {
+            blank_resource_filler(&mut resource);
+            blank_srv_filler(&mut desc);
+        }
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1587,8 +1629,55 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(desc)) = (words(resource), words(desc)) {
+        if blank_filler() {
+            blank_resource_filler(&mut resource);
+        }
         record(handle, View::Placed(true, resource, desc));
+    }
+}
+
+/// Whether the words of placed views that are no part of what they say
+/// (the padding of the descriptions' layouts, the union words a view's
+/// dimension does not use) are set to 0 before the view is kept. The title
+/// leaves there what its stack held, so one view of one texture was a new
+/// shape each time ([`Views::shape`]): the 4,194,304 shapes were full after
+/// 15 minutes of a street, and from then on every placed view was a table
+/// entry for the run, 20,000 more a second, until a 2 GB allocation for
+/// them ended the run (2026-11-28, RX 9070 / 32 GB).
+/// `VICTORY_PLACED_FILLER=1`: kept as the title wrote them, as before.
+fn blank_filler() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_none_or(|v| v != "1"))
+}
+
+/// A resource description's padding: after the dimension and at the end
+/// (`crate::resource::texture_at` leaves them out of its key too).
+fn blank_resource_filler(resource: &mut [u32; 14]) {
+    resource[1] = 0;
+    resource[13] = 0;
+}
+
+/// A shader resource view description (`D3D12_SHADER_RESOURCE_VIEW_DESC`:
+/// format, dimension, mapping, padding, then a union of six words from word
+/// 4): the padding, and the union words past those of its dimension.
+fn blank_srv_filler(desc: &mut [u32; 16]) {
+    let used = match desc[1] {
+        1 => 5,      // buffer: first element (2), count, stride, flags
+        2 => 3,      // 1D: most detailed level, levels, clamp
+        3 => 5,      // 1D array: and first slice, slices
+        4 => 4,      // 2D: most detailed level, levels, plane, clamp
+        5 => 6,      // 2D array: and first slice, slices
+        6 => 1,      // 2D multisampled
+        7 => 2,      // 2D multisampled array: first slice, slices
+        8 | 9 => 3,  // 3D, cube: most detailed level, levels, clamp
+        10 => 5,     // cube array: and first cube, cubes
+        11 => 2,     // acceleration structure: its address
+        _ => return, // unknown: as written
+    };
+    desc[3] = 0;
+    for word in &mut desc[4 + used..10] {
+        *word = 0;
     }
 }
 
@@ -1977,6 +2066,34 @@ mod tests {
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
     #[test]
+    fn placed_views_differing_in_filler_share_a_shape() {
+        if !inline() || !blank_filler() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // A 2D texture no other test uses, viewed as 2D (four union words).
+        let base: [u32; 14] = [3, 0, 0, 0, 0x3a7, 0, 0x1f3, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == base).count();
+        for n in 0..64u32 {
+            let mut resource = base;
+            (resource[1], resource[13]) = (n * 7 + 1, n * 13 + 5);
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2]) = (98, 4, 0x1688);
+            // Padding and the unused union words: what the stack held.
+            (desc[3], desc[8], desc[9]) = (n + 0x51, n * 3 + 9, n ^ 0x77);
+            (desc[10], desc[11]) = (0x4_0000 + n * 0x1_0000, 0xd);
+            create_placed_srv(null, &resource, &desc, at);
+            let Some(View::Placed(false, r, d)) = view(at) else { panic!("not a placed view") };
+            assert_eq!(r, base);
+            assert_eq!((d[3], d[8], d[9]), (0, 0, 0));
+            assert_eq!((d[0], d[1], d[2]), (98, 4, 0x1688));
+        }
+        assert_eq!(shapes(), 1, "one shape whatever the filler");
+    }
+
+    #[test]
     fn views_at_new_addresses_add_no_entries() {
         if !inline() {
             return;
@@ -1985,7 +2102,9 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // (With its padding words 0: they are blanked when the view is kept,
+        // [`blank_filler`].)
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee0_0000 + k as u32 });
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
