@@ -76,3 +76,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Other build folders (a CPU-tuned build, test builds)
+/target-*/

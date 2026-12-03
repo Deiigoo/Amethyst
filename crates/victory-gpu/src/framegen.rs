@@ -1752,6 +1752,8 @@ fn wait_for_presents(api: &Api, state: &mut State) {
 }
 
 /// A line for the menu: what frame generation is this run.
+/// (Kept for the in-game menu from ReVIctory, not wired up here.)
+#[allow(dead_code)]
 pub(crate) fn status_line() -> (String, bool) {
     match status() {
         Status::Off => ("Not started with it: applies on restart.".to_owned(), false),

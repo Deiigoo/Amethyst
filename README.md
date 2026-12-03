@@ -1,168 +1,213 @@
-# VIctory on an RX 7900 XTX
+# Amethyst
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
+[English](#english) · [Español](#español)
 
-## The goal
+Amethyst is a fork of [VIctory](https://github.com/Marvisak/VIctory), by way of
+[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD): a
+compatibility layer that runs an Xbox Series title natively on Windows from
+files you supply. Amethyst adds a launcher window, AMD FSR 4 upscaling and FSR
+frame generation, a borderless window, a performance panel and fixes for RAM
+leaks in long sessions.
 
-**A stable 30 fps or more without ray tracing, then as high a frame rate and as
-low frame times as the PC allows**, on an AMD RX 7900 XTX first and on PCs with
-32 GB (later 16 GB) of RAM.
+**This repository contains no game files, code, keys or assets.** You need your
+own legally obtained copy of the game. Amethyst is not affiliated with or
+endorsed by the game's developer or publisher, by Microsoft, or by AMD.
 
-The way there is **porting, not emulating**: patching the title's renderer so it
-behaves the way a PC renderer does, rather than having the layer watch and copy
-the console's shared memory every frame. Shaders are translated ahead of time
-into a versioned store that is kept between builds. Ray tracing stays optional
-and off by default. The picture comes after the frame rate: texture pop-in and
-lighting that is too bright or too dark when walking indoors are next in line.
+---
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
+## English
 
-## Where it stands (2026-11-26)
+### What Amethyst adds
 
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, ray tracing off.
+| Feature | Switch | Default |
+|---|---|---|
+| Launcher window (Spanish or English, following Windows) | `Amethyst.cmd` | — |
+| Performance panel: FPS (native vs generated), frame graph, GPU, VRAM, CPU per thread, RAM. **F3** shows/hides it | `VICTORY_PANEL=1` | on in the launcher |
+| Borderless fullscreen (also needed for AMD's driver-level AFMF) | `VICTORY_BORDERLESS=1` | off |
+| AMD FSR 4 upscaling to 3840×2160 (quality / balanced / performance) | `VICTORY_FSR_4K=<preset>` | off |
+| FSR 3.1 or FSR 4 frame generation on top of FSR 4 (from ReVIctory) | `VICTORY_FSR_FRAMEGEN=1`, `VICTORY_FRAMEGEN_VERSION=4` | off |
+| Bigger title ring buffer (8 → 16 MB, 256-byte aligned) | `VICTORY_TITLE_RING_PAGES=64`, `VICTORY_TITLE_CBV_ALIGN=256` | off |
+| RAM leak fix 1: unused placed textures are let go | `VICTORY_PLACED_EVICT` | on (`=0` off) |
+| RAM leak fix 2: garbage bytes in texture views are zeroed so they dedupe | `VICTORY_PLACED_FILLER` | on (`=1` off) |
+| Idle draw lists are freed | `VICTORY_LIST_TRIM` | on (`=0` off) |
+| Shaders that crash AMD's compiler are translated another way | `VICTORY_NO_REUSE` | on (`=0` off) |
+| The title's memory mapped in sections, against stutters | `VICTORY_SECTION_MB=16` | 16 in the launcher |
+| Pipeline warm-up: `-Warm` (what you used) / `-WarmAll` (everything recorded) | `victory warm` | — |
 
-| | |
-|---|---|
-| City street, Series S profile, renderer patches 1, 2, 5, 6 and 7 on | about 45 ms a frame (about 22 fps, 44.9 ms in run merge-5) |
-| Same, patches 1, 2, 5 and 6 | 45.6 ms, p95 47 ms |
-| Same, patches 1, 2 and 5 | 47.3 ms (about 21 fps), p95 49 ms |
-| Series X profile, patches 1+2 | about 53 ms (about 19 fps) |
-| Same scene before the patches | 57-75 ms (13-17 fps) |
-| Shaders the title uses that translate | all of them (25,790 of 25,985; the rest are unused geometry shaders) |
-| Memory | about 30 GB of private memory, 10.5 GB of VRAM: **64 GB of RAM recommended** for now |
+Everything experimental is **off by default**. Turn on one thing at a time.
 
-It started at 280 ms a frame in the same scenes three days earlier. What sets
-the frame now is the one thread that submits the title's work to the card
-(about 40 ms); the card itself needs about 36 ms and now waits about 7 ms a frame with nothing queued.
+Known issues: with frame generation on, the HUD can still flicker; trees, signs
+and far objects can flicker in some places; the first run of a new build or
+driver stutters until pipelines are prepared.
 
-### Renderer patches (off by default while they are tested)
+### Requirements
 
-| Switch | What it does |
-|---|---|
-| `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills |
-| `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
-| `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes (~22,000 fills a frame to none; -4.7 ms) |
-| `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
-| `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |
+- Windows 10/11 x64, a CPU with AVX2
+- A Direct3D 12 GPU with Shader Model 6.6 and mesh shaders (developed on AMD Radeon RX 9070 / RX 7900 XTX)
+- 32 GB of RAM at least (64 GB recommended) and a large page file
+- [Rust](https://rustup.rs) (the toolchain version is pinned in `rust-toolchain.toml`) and the MSVC build tools (Visual Studio Build Tools, "Desktop development with C++")
+- Your own dump of the title
 
-### Other switches
-
-| Switch | What it does |
-|---|---|
-| `--console series-s` | The Series S profile: 1080p output, about 5 ms faster, a softer picture |
-| `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile; about 16 ms less card time) |
-| `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
-| `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
-| `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
-
-What is known to be wrong:
-
-- Trees, signs and far objects flicker in the distance in some places.
-- Lighting is too bright or too dark after walking indoors, until the title has
-  run for a while; rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run of a new build stutters while the driver makes pipelines
-  (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
-
-## How to run it
-
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
+### Build
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
+git clone https://github.com/Deiigoo/Amethyst
+cd Amethyst
+copy victory.example.toml victory.toml      # then set your paths, OUTSIDE this folder
+cargo build --locked --profile diag -p victory --features diagnostics   # target\diag (recommended)
+cargo build --locked --release -p victory                               # target\release (optional)
+```
+
+Optional, a build tuned for your own CPU (the launcher's "Tuned for your CPU"
+build); replace `native` with e.g. `znver5` if you want:
+
+```powershell
+$env:CARGO_TARGET_DIR='target-native'; $env:RUSTFLAGS='-C target-cpu=native'
 cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+### Run
 
-For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
-`VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
-`amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
-`Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+Double-click **`Amethyst.cmd`**. Pick your copy's executable on the *Game* page,
+then press **Play**. A PowerShell window opens next to the game; leave it open.
+Close the game with its own window (X / Alt+F4).
 
-`scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
-the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
-and `performance` selects 1920×1080. All three output 3840×2160. With
-`victory run` directly, set `VICTORY_FSR_4K` to the preset name.
-The log reports the provider at context creation and the actual input and
-output sizes at the first successful temporal dispatch. The title profile
-and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
-
-On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
-high-performance adapter with Shader Model 6.6. The runtime logs its adapter
-name, PCI vendor and device IDs, and dedicated VRAM. Set
-`VICTORY_D3D12_ADAPTER` to a zero-based DXGI index or part of the adapter's
-name to select it explicitly. With the launcher, pass
-`-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
-
-Before the first run, ahead of time (both can be stopped and go on later):
+From a terminal instead:
 
 ```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+scripts\amethyst-play.ps1 -Exe <path of your copy's executable>
+scripts\amethyst-play.ps1 -Warm          # with the game closed: prepare the pipelines you used
 ```
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
+Run it from a normal (not administrator) window, so the driver keeps one shader cache.
+`scripts\amethyst-play.ps1` lists all its options at the top; the original
+`scripts\play.ps1` is still there.
+
+### FSR 4 and frame generation
+
+Set `[paths].fidelityfx_dir` in `victory.toml` (or `VICTORY_FIDELITYFX_DIR`) to
+a folder with AMD's signed DLLs: `amd_fidelityfx_upscaler_dx12.dll` for FSR 4,
+plus `amd_fidelityfx_framegeneration_dx12.dll` for frame generation. Get them
+from the `Kits/FidelityFX/signedbin` folder of the
+[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK).
+They are not included here. Then choose *FSR 4 to 4K* and *Frame generation* on
+the launcher's *Experimental* page.
+
+### Data and logs
+
+Saves and caches live in `%LOCALAPPDATA%\victory` (logs as `run-<date>.log`),
+never inside the repository. The launcher keeps its options in
+`%LOCALAPPDATA%\victory\amethyst-launcher.json`.
+
+### More
+
+The upstream fork's README with measurements and every renderer switch:
+[docs/upstream-README.md](docs/upstream-README.md). Asset policy:
+[docs/asset-policy.md](docs/asset-policy.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
-## What is different here
+---
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+## Español
 
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+### Qué añade Amethyst
 
-## Credits
+| Función | Ajuste | Por defecto |
+|---|---|---|
+| Lanzador con ventana (en español o inglés, según Windows) | `Amethyst.cmd` | — |
+| Recuadro de rendimiento: FPS (nativos y generados), gráfica de frames, GPU, VRAM, CPU por hilo, RAM. **F3** lo muestra u oculta | `VICTORY_PANEL=1` | activo en el lanzador |
+| Pantalla completa sin bordes (también hace falta para AFMF del driver de AMD) | `VICTORY_BORDERLESS=1` | desactivado |
+| Escalado AMD FSR 4 a 3840×2160 (calidad / equilibrado / rendimiento) | `VICTORY_FSR_4K=<preset>` | desactivado |
+| Generación de fotogramas FSR 3.1 o FSR 4 sobre FSR 4 (de ReVIctory) | `VICTORY_FSR_FRAMEGEN=1`, `VICTORY_FRAMEGEN_VERSION=4` | desactivado |
+| Búfer circular del juego más grande (8 → 16 MB, alineado a 256 bytes) | `VICTORY_TITLE_RING_PAGES=64`, `VICTORY_TITLE_CBV_ALIGN=256` | desactivado |
+| Arreglo 1 de fuga de RAM: se sueltan las texturas sin usar | `VICTORY_PLACED_EVICT` | activo (`=0` lo quita) |
+| Arreglo 2 de fuga de RAM: se limpian bytes basura de las vistas de textura | `VICTORY_PLACED_FILLER` | activo (`=1` lo quita) |
+| Se liberan las listas de dibujo sin usar | `VICTORY_LIST_TRIM` | activo (`=0` lo quita) |
+| Los shaders que hacen fallar al compilador de AMD se traducen de otra forma | `VICTORY_NO_REUSE` | activo (`=0` lo quita) |
+| La memoria del juego en trozos, contra los tirones | `VICTORY_SECTION_MB=16` | 16 en el lanzador |
+| Preparar pipelines: `-Warm` (lo usado) / `-WarmAll` (todo lo apuntado) | `victory warm` | — |
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
+Todo lo experimental viene **desactivado**. Activa una cosa cada vez.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+Problemas conocidos: con la generación de fotogramas el HUD aún puede parpadear;
+árboles, carteles y objetos lejanos pueden parpadear en algunas zonas; la primera
+partida con un build o driver nuevo da tirones hasta preparar los pipelines.
 
-## License
+### Requisitos
+
+- Windows 10/11 x64, CPU con AVX2
+- Gráfica Direct3D 12 con Shader Model 6.6 y mesh shaders (desarrollado con AMD Radeon RX 9070 / RX 7900 XTX)
+- 32 GB de RAM como mínimo (se recomiendan 64 GB) y un archivo de paginación grande
+- [Rust](https://rustup.rs) (la versión está fijada en `rust-toolchain.toml`) y las herramientas de compilación de MSVC (Visual Studio Build Tools, "Desarrollo para el escritorio con C++")
+- Tu propia copia del juego
+
+### Compilar
+
+```powershell
+git clone https://github.com/Deiigoo/Amethyst
+cd Amethyst
+copy victory.example.toml victory.toml      # pon tus rutas, FUERA de esta carpeta
+cargo build --locked --profile diag -p victory --features diagnostics   # target\diag (recomendado)
+cargo build --locked --release -p victory                               # target\release (opcional)
+```
+
+Opcional, un build optimizado para tu CPU (el "Optimizado para tu CPU" del
+lanzador); puedes cambiar `native` por, por ejemplo, `znver5`:
+
+```powershell
+$env:CARGO_TARGET_DIR='target-native'; $env:RUSTFLAGS='-C target-cpu=native'
+cargo build --locked --profile diag -p victory --features diagnostics
+```
+
+### Jugar
+
+Doble clic en **`Amethyst.cmd`**. En la página *Juego* elige el ejecutable de tu
+copia y pulsa **Jugar**. Se abre una ventana de PowerShell junto al juego: déjala
+abierta. Cierra el juego desde su propia ventana (X / Alt+F4).
+
+Desde una terminal:
+
+```powershell
+scripts\amethyst-play.ps1 -Exe <ruta del ejecutable de tu copia>
+scripts\amethyst-play.ps1 -Warm          # con el juego cerrado: prepara los pipelines que usaste
+```
+
+Ábrelo desde una ventana normal (no de administrador), para que el driver use una
+sola caché de shaders. `scripts\amethyst-play.ps1` explica todas sus opciones al
+principio; el `scripts\play.ps1` original sigue ahí.
+
+### FSR 4 y generación de fotogramas
+
+Pon en `[paths].fidelityfx_dir` de `victory.toml` (o en `VICTORY_FIDELITYFX_DIR`)
+una carpeta con las DLL firmadas por AMD: `amd_fidelityfx_upscaler_dx12.dll` para
+FSR 4 y además `amd_fidelityfx_framegeneration_dx12.dll` para la generación de
+fotogramas. Están en la carpeta `Kits/FidelityFX/signedbin` del
+[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK);
+no se incluyen aquí. Después elige *FSR 4 a 4K* y *Generación de fotogramas* en la
+página *Experimental* del lanzador.
+
+### Datos y registros
+
+Las partidas y cachés van en `%LOCALAPPDATA%\victory` (los registros como
+`run-<fecha>.log`), nunca dentro del repositorio. El lanzador guarda sus opciones
+en `%LOCALAPPDATA%\victory\amethyst-launcher.json`.
+
+---
+
+## Credits / Créditos
+
+Amethyst is built on other people's work; the full history is kept and commits
+taken from elsewhere name their source. / Amethyst se basa en el trabajo de otros;
+se conserva todo el historial.
+
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors: the loader, runtime services, Direct3D 12 back end and shader recompiler.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: the fork Amethyst starts from, with its renderer patches and AMD fixes.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[DexNom/VIctory](https://github.com/DexNom/VIctory)** (PC FidelityFX bridge), **[myokex/victory-amd](https://github.com/myokex/victory-amd)**, **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, Geckomacabre and cxy0072019-sketch: see [docs/upstream-README.md](docs/upstream-README.md).
+- **ReVIctory** by zeex64: FSR frame generation, borderless window and several experimental switches.
+- AMD FidelityFX is AMD's; its DLLs are not distributed here.
+- Amethyst's changes were made with [Claude Code](https://claude.com/claude-code).
+
+## License / Licencia
 
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
 covered is named in [docs/asset-policy.md](docs/asset-policy.md).

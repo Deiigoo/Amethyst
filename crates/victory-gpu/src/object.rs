@@ -72,6 +72,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
 }
 
 /// The reference count now (diagnostics: who holds title objects).
+#[allow(dead_code)]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.load(Ordering::Relaxed)
